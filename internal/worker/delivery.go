@@ -159,7 +159,38 @@ func (w *Worker) flush(ctx context.Context, key string, dest map[string]notify.E
 
 var deliveryWake = make(chan struct{}, 1)
 
+func (w *Worker) checkpoint() bool {
+	if err := w.Store.FlushSamples(); err != nil {
+		if w.Log != nil {
+			w.Log.Printf("监控数据写入失败，保留内存数据等待重试: %v", err)
+		}
+		return false
+	}
+	return true
+}
+
+func (w *Worker) runCheckpoints(ctx context.Context) {
+	const interval = 2 * time.Hour
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if w.checkpoint() {
+				timer.Reset(interval)
+			} else {
+				timer.Reset(time.Minute)
+			}
+		}
+	}
+}
+
 func (w *Worker) Background(ctx context.Context) {
+	if w.Store.LowIO() {
+		go w.runCheckpoints(ctx)
+	}
 	go w.processOutbox(ctx)
 	go w.watchTrafficStops(ctx)
 	go w.watchHighSamples(ctx)

@@ -56,6 +56,9 @@ func (s *Store) PurgeCloudMissing(identity, region, instance string) (bool, erro
 		}
 		return false, tx.Commit()
 	}
+	if err = s.flushSamples(tx); err != nil {
+		return false, err
+	}
 	for _, id := range ids {
 		if err = archive(tx, id, true); err != nil {
 			return false, err

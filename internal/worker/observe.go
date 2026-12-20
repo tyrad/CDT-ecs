@@ -90,6 +90,7 @@ func (w *Worker) start(ctx context.Context, c cloud.Client, a app.Account) error
 }
 func (w *Worker) inspectNetwork(ctx context.Context, c cloud.Client, a app.Account, i cloud.Instance, now time.Time) {
 	o := w.Store.Observation(a.ID)
+	reclaim := o.Reclaim
 	if api, ok := c.(*cloud.Service); ok {
 		key := store.Fingerprint(a.AccessKeyID)
 		inner, cancel := context.WithTimeout(ctx, 6*time.Second)
@@ -122,6 +123,8 @@ func (w *Worker) inspectNetwork(ctx context.Context, c cloud.Client, a app.Accou
 	o.Reclaim = i.Reclaim
 	if err := w.Store.Observe(a, now, o); err != nil {
 		w.Store.AddLog("warning", "运行时长记录失败")
+	} else if reclaim != o.Reclaim {
+		w.checkpoint()
 	}
 }
 func (w *Worker) recordSample(ctx context.Context, a app.Account, gb float64, now time.Time) {
@@ -133,6 +136,7 @@ func (w *Worker) recordReading(ctx context.Context, a app.Account, reading Traff
 		_ = w.Store.Observe(a, now, o)
 		o = w.Store.Observation(a.ID)
 	}
+	burst := o.Burst
 	source := "CMS"
 	at := reading.At
 	gb := reading.RawGB
@@ -189,6 +193,9 @@ func (w *Worker) recordReading(ctx context.Context, a app.Account, reading Traff
 		}
 	}
 	_ = w.Store.Observe(a, now, o)
+	if o.Burst != burst {
+		w.checkpoint()
+	}
 }
 func (w *Worker) finishCycle(ctx context.Context, now time.Time, interval time.Duration) {
 	all, err := w.Store.LoadAccounts(false)
@@ -206,10 +213,13 @@ func (w *Worker) finishCycle(ctx context.Context, now time.Time, interval time.D
 			bad++
 		}
 	}
+	previousBad := w.Store.GetSetting("cycle_bad", "0") != "0"
 	w.Store.SetLastRun()
 	_ = w.Store.SetSetting("cycle_interval", fmt.Sprint(int64(interval.Seconds())))
 	_ = w.Store.SetSetting("cycle_bad", fmt.Sprint(bad))
-	w.Store.AddLog("heartbeat", fmt.Sprintf("监控已完成，共 %d 台，异常 %d 台", len(all), bad))
+	if err := w.Store.RecordHeartbeat(fmt.Sprintf("监控已完成，共 %d 台，异常 %d 台", len(all), bad), bad == 0); err != nil {
+		w.Store.AddLog("error", "记录巡检心跳失败: "+err.Error())
+	}
 	if bad == 0 && w.Store.GetSetting("cycle_alert", "0") == "1" {
 		w.signal(ctx, "监控恢复", "运行中的实例已恢复采集")
 		_ = w.Store.SetSetting("cycle_alert", "0")
@@ -226,6 +236,9 @@ func (w *Worker) finishCycle(ctx context.Context, now time.Time, interval time.D
 	}
 	if bad == 0 {
 		_ = w.Store.SetSetting("cycle_good", fmt.Sprint(time.Now().Unix()))
+	}
+	if bad > 0 || previousBad {
+		w.checkpoint()
 	}
 }
 

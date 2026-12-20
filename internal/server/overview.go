@@ -120,7 +120,7 @@ func (s *Server) pools(groups []app.AccountGroup, accounts []app.Account, probes
 	}
 	// Compare consecutive daily CMS snapshots only. A missing day is unknown.
 	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	rows, err := s.Store.DB.Query("SELECT account_id,traffic,recorded_at FROM traffic_daily WHERE recorded_at>=? AND recorded_at<? ORDER BY recorded_at", midnight.AddDate(0, 0, -2).Unix(), midnight.AddDate(0, 0, 1).Unix())
+	rows, err := s.Store.DB.Query("SELECT account_id,traffic,recorded_at FROM "+s.Store.TrafficDailyTable()+" WHERE recorded_at>=? AND recorded_at<? ORDER BY recorded_at", midnight.AddDate(0, 0, -2).Unix(), midnight.AddDate(0, 0, 1).Unix())
 	if err != nil {
 		return out
 	}

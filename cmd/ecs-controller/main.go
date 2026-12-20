@@ -35,11 +35,19 @@ func main() {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	st, err := store.Open(dataDir)
+	lowIO := env("ECS_NAS_LOW_IO", "0")
+	st, err := store.OpenWithLowIO(dataDir, lowIO == "1" || strings.EqualFold(lowIO, "true"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer st.Close()
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Printf("关闭数据库失败: %v", err)
+		}
+	}()
+	if st.LowIO() {
+		log.Print("NAS 低写入模式已开启，常规监控数据每两小时保存")
+	}
 
 	client := buildCloudClient()
 	root := env("ECS_APP_DIR", ".")
@@ -56,7 +64,11 @@ func main() {
 	}, Log: log.Default()}
 	go srv.RunBackups(ctx)
 	go w.Run(ctx)
-	go w.Monitor(ctx, time.Duration(numberEnv("ECS_MONITOR_INTERVAL", 60))*time.Second)
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		w.Monitor(ctx, time.Duration(numberEnv("ECS_MONITOR_INTERVAL", 60))*time.Second)
+	}()
 	go w.TelegramControl(ctx)
 	go w.Background(ctx)
 
@@ -70,7 +82,9 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -78,7 +92,18 @@ func main() {
 	}()
 	log.Printf("ecs-controller listening on %s (version=%s)", addr, app.Version)
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if flushErr := st.FlushSamples(); flushErr != nil {
+			log.Print(flushErr)
+		}
 		log.Fatal(err)
+	}
+	if st.LowIO() {
+		select {
+		case <-monitorDone:
+		case <-time.After(5 * time.Second):
+			log.Print("等待巡检退出超时，保存当前已有数据")
+		}
+		<-shutdownDone
 	}
 }
 

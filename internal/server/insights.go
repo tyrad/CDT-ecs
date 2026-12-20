@@ -184,7 +184,7 @@ func (s *Server) insights(w http.ResponseWriter, r *http.Request) {
 	var pending, failed int
 	_ = s.Store.DB.QueryRow("SELECT count(*) FROM deliveries WHERE done=0").Scan(&pending)
 	_ = s.Store.DB.QueryRow("SELECT count(*) FROM deliveries WHERE done=-1").Scan(&failed)
-	rows, err := s.Store.DB.Query(`SELECT t.day,t.account_id,t.region,t.archived,t.runtime,t.observed,t.stopped,CASE WHEN substr(t.day,9)='01' THEN t.total WHEN t.total>=p.total THEN t.total-p.total END,t.total FROM history_days t LEFT JOIN history_days p ON p.account_id=t.account_id AND p.day=date(t.day,'-1 day') WHERE t.day>=? ORDER BY t.day DESC,t.account_id`, from)
+	rows, err := s.Store.DB.Query(`SELECT t.day,t.account_id,t.region,t.archived,t.runtime,t.observed,t.stopped,CASE WHEN substr(t.day,9)='01' THEN t.total WHEN t.total>=p.total THEN t.total-p.total END,t.total FROM `+s.Store.HistoryDaysTable()+` t LEFT JOIN `+s.Store.HistoryDaysTable()+` p ON p.account_id=t.account_id AND p.day=date(t.day,'-1 day') WHERE t.day>=? ORDER BY t.day DESC,t.account_id`, from)
 	if err != nil {
 		s.error(w, 500, "历史读取失败")
 		return

@@ -41,6 +41,9 @@ func (s *Store) Snapshot(path string) error {
 	if path == "" {
 		return fmt.Errorf("snapshot path is empty")
 	}
+	if err := s.FlushSamples(); err != nil {
+		return err
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove old snapshot: %w", err)
 	}
@@ -128,6 +131,9 @@ func (s *Store) RestoreSnapshot(path string, encryptionKey [32]byte) error {
 		return fmt.Errorf("restore database: %w", cause)
 	}
 
+	if err = s.flushSamples(tx); err != nil {
+		return rollback(err)
+	}
 	allDurable := append(append([]string(nil), backupTables...), optionalBackupTables...)
 	for _, table := range allDurable {
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {

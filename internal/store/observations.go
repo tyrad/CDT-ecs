@@ -35,7 +35,7 @@ type Point struct {
 
 func (s *Store) Observation(id int64) (o Observation) {
 	var b string
-	if s.DB.QueryRow("SELECT data FROM cdt_live WHERE account_id=?", id).Scan(&b) == nil {
+	if s.DB.QueryRow("SELECT data FROM "+s.live("cdt_live")+" WHERE account_id=?", id).Scan(&b) == nil {
 		_ = json.Unmarshal([]byte(b), &o)
 	}
 	return
@@ -79,7 +79,10 @@ func (s *Store) Observe(a app.Account, now time.Time, o Observation) error {
 		if start.Month() == now.Month() {
 			o.Runtime += run
 		}
-		if _, err = tx.Exec(`INSERT INTO history_days(day,account_id,region,runtime,observed,stopped) VALUES(?,?,?,?,?,?) ON CONFLICT(day,account_id) DO UPDATE SET runtime=runtime+excluded.runtime,observed=observed+excluded.observed,stopped=stopped+excluded.stopped`, start.Format("2006-01-02"), a.ID, a.RegionID, run, observed, stopped); err != nil {
+		if err = s.stageDay(tx, a.ID, start.Format("2006-01-02")); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`INSERT INTO `+s.pending("history_days")+`(day,account_id,region,runtime,observed,stopped,archived) VALUES(?,?,?,?,?,?,0) ON CONFLICT(day,account_id) DO UPDATE SET runtime=runtime+excluded.runtime,observed=observed+excluded.observed,stopped=stopped+excluded.stopped`, start.Format("2006-01-02"), a.ID, a.RegionID, run, observed, stopped); err != nil {
 			return err
 		}
 		start = end
@@ -91,7 +94,7 @@ func (s *Store) Observe(a app.Account, now time.Time, o Observation) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO cdt_live VALUES(?,?)", a.ID, string(raw)); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO "+s.pending("cdt_live")+" VALUES(?,?)", a.ID, string(raw)); err != nil {
 		return err
 	}
 	return tx.Commit()

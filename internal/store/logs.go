@@ -119,7 +119,13 @@ func (s *Store) QueryLogs(ctx context.Context, query LogQuery) (LogPage, error) 
 		return page, err
 	}
 	var heartbeat LogRecord
-	err = tx.QueryRowContext(ctx, `SELECT id,type,message,created_at FROM logs WHERE type='heartbeat' ORDER BY id DESC LIMIT 1`).Scan(&heartbeat.ID, &heartbeat.Type, &heartbeat.Message, &heartbeat.CreatedAt)
+	latestHeartbeat := `SELECT id,type,message,created_at FROM logs WHERE type='heartbeat' ORDER BY id DESC LIMIT 1`
+	// Keep pagination on durable IDs. The current (uncommitted) heartbeat
+	// has no log ID yet and is reported only in the live status field.
+	if s.lowIO {
+		latestHeartbeat = "SELECT 0,'heartbeat',message,created_at FROM pending_heartbeat UNION ALL SELECT * FROM (" + latestHeartbeat + ") LIMIT 1"
+	}
+	err = tx.QueryRowContext(ctx, latestHeartbeat).Scan(&heartbeat.ID, &heartbeat.Type, &heartbeat.Message, &heartbeat.CreatedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return page, err
 	}

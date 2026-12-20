@@ -21,6 +21,7 @@ services:
       ECS_SETUP_TOKEN: ${ECS_SETUP_TOKEN:-}
       ECS_COOKIE_SECURE: ${ECS_COOKIE_SECURE:-0}
       ECS_TRUSTED_PROXIES: ${ECS_TRUSTED_PROXIES:-}
+      ECS_NAS_LOW_IO: ${ECS_NAS_LOW_IO:-0}
       ECS_MONITOR_INTERVAL: ${ECS_MONITOR_INTERVAL:-60}
     security_opt:
       - no-new-privileges:true

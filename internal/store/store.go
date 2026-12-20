@@ -24,6 +24,7 @@ import (
 )
 
 type Store struct {
+	lowIO      bool
 	DB         *sql.DB
 	Key        [32]byte
 	keyMu      sync.RWMutex
@@ -60,7 +61,9 @@ type TelegramActionToken struct {
 	ExpiresAt int64
 }
 
-func Open(dataDir string) (*Store, error) {
+func Open(dataDir string) (*Store, error) { return OpenWithLowIO(dataDir, false) }
+
+func OpenWithLowIO(dataDir string, lowIO bool) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
@@ -79,10 +82,17 @@ func Open(dataDir string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if lowIO {
+		if err := s.initLowIO(); err != nil {
+			db.Close()
+			return nil, err
+		}
+		s.lowIO = true
+	}
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.DB.Close() }
+func (s *Store) Close() error { return errors.Join(s.FlushSamples(), s.DB.Close()) }
 
 func (s *Store) loadKey(path string) error {
 	if raw, err := os.ReadFile(path); err == nil {
@@ -569,7 +579,7 @@ func ensureColumn(db *sql.DB, table, column, definition string) error {
 
 func (s *Store) GetSetting(key, fallback string) string {
 	var value string
-	if err := s.DB.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&value); err != nil {
+	if err := s.DB.QueryRow(`SELECT value FROM `+s.live("settings")+` WHERE key = ?`, key).Scan(&value); err != nil {
 		return fallback
 	}
 	if value == "" || value == "<nil>" {
@@ -592,6 +602,13 @@ func (s *Store) SetSettings(values map[string]string) error {
 	return tx.Commit()
 }
 func (s *Store) SetSetting(key, value string) error {
+	if s.lowIO {
+		switch key {
+		case "monitor_started", "last_monitor_run", "cycle_good", "cycle_interval", "cycle_bad", "cycle_fails":
+			_, err := s.DB.Exec("INSERT OR REPLACE INTO pending_settings(key,value) VALUES(?,?)", key, value)
+			return err
+		}
+	}
 	_, err := s.DB.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
 }
@@ -646,7 +663,7 @@ func (s *Store) CleanupTelegramActionTokens() error {
 }
 
 func (s *Store) Settings() map[string]string {
-	rows, err := s.DB.Query(`SELECT key,value FROM settings`)
+	rows, err := s.DB.Query(`SELECT key,value FROM ` + s.live("settings"))
 	if err != nil {
 		return map[string]string{}
 	}
@@ -697,6 +714,11 @@ func (s *Store) ClearLogs(tab string) error {
 		return fmt.Errorf("%w: 无效的日志类别", ErrInvalidLogQuery)
 	}
 	if tab == "heartbeat" {
+		if s.lowIO {
+			if _, err := s.DB.Exec("DELETE FROM pending_heartbeat"); err != nil {
+				return err
+			}
+		}
 		_, err := s.DB.Exec(`DELETE FROM logs WHERE type = 'heartbeat'`)
 		return err
 	}
@@ -1099,7 +1121,7 @@ func (s *Store) LoadAccounts(includeDeleted bool) ([]app.Account, error) {
 	if includeDeleted {
 		where = ""
 	}
-	rows, err := s.DB.Query(`SELECT ` + accountSelectColumns + ` FROM accounts ` + where + ` ORDER BY CASE WHEN COALESCE(sort_order,0)>0 THEN 0 ELSE 1 END,COALESCE(sort_order,0),COALESCE(region_id,''),COALESCE(remark,''),id`)
+	rows, err := s.DB.Query(`SELECT ` + s.accountColumns() + ` FROM accounts ` + where + ` ORDER BY CASE WHEN COALESCE(sort_order,0)>0 THEN 0 ELSE 1 END,COALESCE(sort_order,0),COALESCE(region_id,''),COALESCE(remark,''),id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1120,7 +1142,7 @@ func (s *Store) Account(id int64, includeDeleted bool) (*app.Account, error) {
 	if includeDeleted {
 		where = "WHERE id = ?"
 	}
-	row := s.DB.QueryRow(`SELECT `+accountSelectColumns+` FROM accounts `+where+` LIMIT 1`, id)
+	row := s.DB.QueryRow(`SELECT `+s.accountColumns()+` FROM accounts `+where+` LIMIT 1`, id)
 	a, err := s.scanAccount(row)
 	if err != nil {
 		return nil, err
@@ -1138,6 +1160,8 @@ func (s *Store) SaveInventory(a app.Account) error { return s.writeAccount(a, tr
 // overwrite its policy, credentials or protection locks, or recreate it after
 // removal. Only inventory discovery is allowed to insert a new row.
 func (s *Store) SaveObservation(a app.Account) error {
+	// A history write failure must not prevent a safety transition.
+	flushErr := s.FlushSamples()
 	_, err := s.DB.Exec(`UPDATE accounts SET
         traffic_used=?,traffic_billing_month=?,instance_status=?,updated_at=?,last_keep_alive_at=?,
         schedule_last_start_date=?,schedule_last_stop_date=?,schedule_stop_active=?,
@@ -1155,7 +1179,7 @@ func (s *Store) SaveObservation(a app.Account) error {
 		a.HealthStatus, a.TrafficAPIStatus, a.TrafficAPIMessage, boolInt(a.ProtectionSuspended),
 		a.ProtectionSuspendReason, a.ProtectionNotifiedAt, a.LastSeenAt, a.MissingCount, a.MissingSince, a.CloudPresence,
 		a.ID, a.AccessKeyID, a.RegionID, a.InstanceID, a.GroupKey, a.LastSeenAt, a.TrafficBillingMonth, a.TrafficBillingMonth)
-	return err
+	return errors.Join(flushErr, err)
 }
 func (s *Store) writeAccount(a app.Account, observation bool) error {
 	if a.CloudPresence == "" {
@@ -1241,6 +1265,9 @@ func (s *Store) DeleteInstanceData(id int64) error {
 	rollback := func(cause error) error {
 		_ = tx.Rollback()
 		return cause
+	}
+	if err := s.flushSamples(tx); err != nil {
+		return rollback(err)
 	}
 	if err := archive(tx, id, false); err != nil {
 		return rollback(err)
@@ -1817,7 +1844,7 @@ func (s *Store) SetLastRun() {
 
 func (s *Store) InstanceTrafficUsage(accountID int64, instanceID, month string) (TrafficSample, error) {
 	var sample TrafficSample
-	err := s.DB.QueryRow(`SELECT traffic_bytes,last_sample_ms FROM instance_traffic_usage WHERE account_id=? AND instance_id=? AND billing_month=?`, accountID, instanceID, month).Scan(&sample.TrafficBytes, &sample.LastSampleMS)
+	err := s.DB.QueryRow(`SELECT traffic_bytes,last_sample_ms FROM `+s.live("instance_traffic_usage")+` WHERE account_id=? AND instance_id=? AND billing_month=?`, accountID, instanceID, month).Scan(&sample.TrafficBytes, &sample.LastSampleMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TrafficSample{}, nil
 	}
@@ -1825,9 +1852,7 @@ func (s *Store) InstanceTrafficUsage(accountID int64, instanceID, month string) 
 }
 
 func (s *Store) AddInstanceTraffic(accountID int64, instanceID, month string, deltaBytes float64, lastSampleMS int64) (TrafficSample, error) {
-	now := time.Now().Unix()
-	_, err := s.DB.Exec(`INSERT INTO instance_traffic_usage(account_id,instance_id,billing_month,traffic_bytes,last_sample_ms,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,instance_id,billing_month) DO UPDATE SET traffic_bytes=instance_traffic_usage.traffic_bytes+CASE WHEN excluded.last_sample_ms>instance_traffic_usage.last_sample_ms THEN excluded.traffic_bytes ELSE 0 END,last_sample_ms=MAX(instance_traffic_usage.last_sample_ms,excluded.last_sample_ms),updated_at=excluded.updated_at`, accountID, instanceID, month, deltaBytes, lastSampleMS, now)
-	if err != nil {
+	if err := s.updateLedger(accountID, instanceID, month, deltaBytes, lastSampleMS, true); err != nil {
 		return TrafficSample{}, err
 	}
 	return s.InstanceTrafficUsage(accountID, instanceID, month)
@@ -1836,26 +1861,63 @@ func (s *Store) AddInstanceTraffic(accountID int64, instanceID, month string, de
 // SetInstanceTraffic stores a monthly CMS total monotonically within the same
 // billing month so replacing an EIP/public IP never erases earlier usage.
 func (s *Store) SetInstanceTraffic(accountID int64, instanceID, month string, trafficBytes float64, lastSampleMS int64) (TrafficSample, error) {
-	now := time.Now().Unix()
-	_, err := s.DB.Exec(`INSERT INTO instance_traffic_usage(account_id,instance_id,billing_month,traffic_bytes,last_sample_ms,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account_id,instance_id,billing_month) DO UPDATE SET traffic_bytes=MAX(instance_traffic_usage.traffic_bytes,excluded.traffic_bytes),last_sample_ms=MAX(instance_traffic_usage.last_sample_ms,excluded.last_sample_ms),updated_at=excluded.updated_at`, accountID, instanceID, month, trafficBytes, lastSampleMS, now)
-	if err != nil {
+	if err := s.updateLedger(accountID, instanceID, month, trafficBytes, lastSampleMS, false); err != nil {
 		return TrafficSample{}, err
 	}
 	return s.InstanceTrafficUsage(accountID, instanceID, month)
 }
 
+func (s *Store) updateLedger(accountID int64, instanceID, month string, amount float64, last int64, delta bool) error {
+	table := s.pending("instance_traffic_usage")
+	value := "MAX(traffic_bytes,excluded.traffic_bytes)"
+	if delta {
+		value = "traffic_bytes+CASE WHEN excluded.last_sample_ms>last_sample_ms THEN excluded.traffic_bytes ELSE 0 END"
+	}
+	q := "INSERT INTO " + table + `(account_id,instance_id,billing_month,traffic_bytes,last_sample_ms,updated_at) VALUES(?,?,?,?,?,?)
+        ON CONFLICT(account_id,instance_id,billing_month) DO UPDATE SET traffic_bytes=` + value + `,last_sample_ms=MAX(last_sample_ms,excluded.last_sample_ms),updated_at=excluded.updated_at`
+	if !s.lowIO {
+		_, err := s.DB.Exec(q, accountID, instanceID, month, amount, last, time.Now().Unix())
+		return err
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO pending_instance_traffic_usage
+        SELECT account_id,instance_id,billing_month,traffic_bytes,last_sample_ms,updated_at FROM instance_traffic_usage
+        WHERE account_id=? AND instance_id=? AND billing_month=?`, accountID, instanceID, month); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(q, accountID, instanceID, month, amount, last, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) AddTrafficHistory(accountID int64, traffic float64, at time.Time) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = s.stageDay(tx, accountID, app.BillingNow(at).Format("2006-01-02")); err != nil {
+		return err
+	}
 	hour := at.Truncate(time.Hour).Unix()
 	at = app.BillingNow(at)
 	day := time.Date(at.Year(), at.Month(), at.Day(), 0, 0, 0, 0, at.Location()).Unix()
-	if _, err := s.DB.Exec(`INSERT INTO traffic_hourly(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, hour); err != nil {
+	if _, err := tx.Exec(`INSERT INTO `+s.pending("traffic_hourly")+`(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, hour); err != nil {
 		return err
 	}
-	if _, err := s.DB.Exec(`INSERT INTO history_days(day,account_id,region,total) SELECT ?,id,region_id,? FROM accounts WHERE id=? ON CONFLICT(day,account_id) DO UPDATE SET total=excluded.total`, at.Format("2006-01-02"), traffic, accountID); err != nil {
+	if _, err := tx.Exec(`INSERT INTO `+s.pending("history_days")+`(day,account_id,region,total,runtime,observed,stopped,archived) SELECT ?,id,region_id,?,0,0,0,0 FROM accounts WHERE id=? ON CONFLICT(day,account_id) DO UPDATE SET total=excluded.total`, at.Format("2006-01-02"), traffic, accountID); err != nil {
 		return err
 	}
-	_, err := s.DB.Exec(`INSERT INTO traffic_daily(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, day)
-	return err
+	_, err = tx.Exec(`INSERT INTO `+s.pending("traffic_daily")+`(account_id,traffic,recorded_at) VALUES(?,?,?) ON CONFLICT(account_id,recorded_at) DO UPDATE SET traffic=excluded.traffic`, accountID, traffic, day)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DailyTrafficDelta returns the change in the cumulative CMS traffic value
@@ -1867,13 +1929,13 @@ func (s *Store) DailyTrafficDelta(accountID int64, day time.Time) (float64, bool
 	start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, day.Location())
 	end := start.AddDate(0, 0, 1)
 	var current, previous float64
-	if err := s.DB.QueryRow(`SELECT traffic FROM traffic_daily WHERE account_id=? AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at DESC LIMIT 1`, accountID, start.Unix(), end.Unix()).Scan(&current); err != nil {
+	if err := s.DB.QueryRow(`SELECT traffic FROM `+s.live("traffic_daily")+` WHERE account_id=? AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at DESC LIMIT 1`, accountID, start.Unix(), end.Unix()).Scan(&current); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false, nil
 		}
 		return 0, false, err
 	}
-	if err := s.DB.QueryRow(`SELECT traffic FROM traffic_daily WHERE account_id=? AND recorded_at<? ORDER BY recorded_at DESC LIMIT 1`, accountID, start.Unix()).Scan(&previous); err != nil {
+	if err := s.DB.QueryRow(`SELECT traffic FROM `+s.live("traffic_daily")+` WHERE account_id=? AND recorded_at<? ORDER BY recorded_at DESC LIMIT 1`, accountID, start.Unix()).Scan(&previous); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false, nil
 		}
@@ -1888,7 +1950,7 @@ func (s *Store) DailyTrafficDelta(accountID int64, day time.Time) (float64, bool
 
 func (s *Store) AccountHistory(accountID int64) (map[string]any, error) {
 	result := map[string]any{"history_24h": []map[string]any{}, "history_30d": []map[string]any{}}
-	rows, err := s.DB.Query(`SELECT traffic,recorded_at FROM traffic_hourly WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at`, accountID, time.Now().Add(-24*time.Hour).Unix())
+	rows, err := s.DB.Query(`SELECT traffic,recorded_at FROM `+s.live("traffic_hourly")+` WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at`, accountID, time.Now().Add(-24*time.Hour).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -1904,7 +1966,7 @@ func (s *Store) AccountHistory(accountID int64) (map[string]any, error) {
 		hourly = append(hourly, map[string]any{"time": t.Format("15:04"), "full_time": t.Format("2006-01-02 15:04"), "value": traffic})
 	}
 	result["history_24h"] = hourly
-	rows, err = s.DB.Query(`SELECT traffic,recorded_at FROM traffic_daily WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at`, accountID, time.Now().Add(-30*24*time.Hour).Unix())
+	rows, err = s.DB.Query(`SELECT traffic,recorded_at FROM `+s.live("traffic_daily")+` WHERE account_id=? AND recorded_at>=? ORDER BY recorded_at`, accountID, time.Now().Add(-30*24*time.Hour).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -1925,7 +1987,7 @@ func (s *Store) AccountHistory(accountID int64) (map[string]any, error) {
 func (s *Store) GetBillingCache(accountID int64, cacheType, cycle string, maxAge time.Duration) (map[string]any, bool) {
 	var raw string
 	var updated int64
-	err := s.DB.QueryRow(`SELECT data,updated_at FROM billing_cache WHERE account_id=? AND cache_type=? AND billing_cycle=?`, accountID, cacheType, cycle).Scan(&raw, &updated)
+	err := s.DB.QueryRow(`SELECT data,updated_at FROM `+s.live("billing_cache")+` WHERE account_id=? AND cache_type=? AND billing_cycle=?`, accountID, cacheType, cycle).Scan(&raw, &updated)
 	if err != nil || time.Now().Unix()-updated > int64(maxAge.Seconds()) {
 		return nil, false
 	}
@@ -1946,14 +2008,18 @@ func (s *Store) SetBillingCache(accountID int64, cacheType, cycle string, data m
 	if err != nil {
 		return err
 	}
-	_, err = s.DB.Exec(`INSERT INTO billing_cache(account_id,cache_type,billing_cycle,data,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(account_id,cache_type,billing_cycle) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at`, accountID, cacheType, cycle, string(raw), time.Now().Unix())
+	table := "billing_cache"
+	if cacheType == "cdt_traffic" || cacheType == "cdt_protection" {
+		table = s.pending(table)
+	}
+	_, err = s.DB.Exec(`INSERT INTO `+table+`(account_id,cache_type,billing_cycle,data,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(account_id,cache_type,billing_cycle) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at`, accountID, cacheType, cycle, string(raw), time.Now().Unix())
 	return err
 }
 
 func (s *Store) GetSharedBillingCache(scopeKey, cacheType, cycle string, maxAge time.Duration) (map[string]any, bool) {
 	var raw string
 	var updated int64
-	err := s.DB.QueryRow(`SELECT data,updated_at FROM shared_billing_cache WHERE scope_key=? AND cache_type=? AND billing_cycle=?`, scopeKey, cacheType, cycle).Scan(&raw, &updated)
+	err := s.DB.QueryRow(`SELECT data,updated_at FROM `+s.live("shared_billing_cache")+` WHERE scope_key=? AND cache_type=? AND billing_cycle=?`, scopeKey, cacheType, cycle).Scan(&raw, &updated)
 	if err != nil || time.Now().Unix()-updated > int64(maxAge.Seconds()) {
 		return nil, false
 	}
@@ -1972,7 +2038,11 @@ func (s *Store) SetSharedBillingCache(scopeKey, cacheType, cycle string, data ma
 	if err != nil {
 		return err
 	}
-	_, err = s.DB.Exec(`INSERT INTO shared_billing_cache(scope_key,cache_type,billing_cycle,data,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(scope_key,cache_type,billing_cycle) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at`, scopeKey, cacheType, cycle, string(raw), time.Now().Unix())
+	table := "shared_billing_cache"
+	if cacheType == "cdt_traffic" || cacheType == "cdt_protection" {
+		table = s.pending(table)
+	}
+	_, err = s.DB.Exec(`INSERT INTO `+table+`(scope_key,cache_type,billing_cycle,data,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(scope_key,cache_type,billing_cycle) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at`, scopeKey, cacheType, cycle, string(raw), time.Now().Unix())
 	return err
 }
 

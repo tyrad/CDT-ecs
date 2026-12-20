@@ -213,6 +213,7 @@ func (w *Worker) processMonitorAccount(ctx context.Context, account app.Account,
 		w.runCachedAutomation(ctx, client, &account, now, threshold, thresholdAction, shutdownMode, keepAlive, monthlyAutoStart)
 		return
 	}
+	before := account
 	oldPublicIP := account.PublicIP
 	oldStatus := account.InstanceStatus
 	describe, cancelDescribe := context.WithTimeout(ctx, 10*time.Second)
@@ -326,7 +327,7 @@ func (w *Worker) processMonitorAccount(ctx context.Context, account app.Account,
 		_ = w.Store.CalibrateProbe(account.ID, account.TrafficBillingMonth, sample.RawGB*(1<<30))
 	}
 	w.applyTrafficProtection(ctx, client, &account, now, threshold, thresholdAction, shutdownMode, traffic, true, keepAlive, monthlyAutoStart)
-	if err := w.Store.SaveObservation(account); err != nil {
+	if err := w.Store.SaveMonitorSample(before, account); err != nil {
 		w.Store.AddLog("error", "保存监控状态失败: "+err.Error())
 	}
 	if !w.passive(account.ID, now) && account.PublicIP != "" && account.PublicIP != oldPublicIP && account.SoftBreakerState == "" && !w.Store.AccountHasCriticalEIPSwitch(account.ID) {
@@ -334,6 +335,13 @@ func (w *Worker) processMonitorAccount(ctx context.Context, account app.Account,
 		_ = w.SyncBoundDNSForAccount(ctx, account, true, false)
 		w.dispatchEvent(ctx, notify.Event{Title: "公网 IP 已变化", Summary: fmt.Sprintf("%s 公网 IP 已从 %s 变为 %s", accountLabel(account), oldPublicIP, account.PublicIP), AccountID: accountLabel(account), Text: fmt.Sprintf("【ECS 控制台】公网 IP 已变化\n实例: %s\n实例 ID: %s\n旧 IP: %s\n新 IP: %s\n时间: %s", accountLabel(account), account.InstanceID, oldPublicIP, account.PublicIP, app.BillingNow(now).Format("2006-01-02 15:04:05")), Fields: map[string]string{"old_ip": oldPublicIP, "new_ip": account.PublicIP, "instance_id": account.InstanceID}})
 	}
+}
+
+func (w *Worker) inventoryInterval() time.Duration {
+	if w.Store.LowIO() {
+		return time.Hour
+	}
+	return cloudInventoryInterval
 }
 
 func (w *Worker) reconcileCloudInventory(ctx context.Context, now time.Time) {
@@ -345,11 +353,11 @@ func (w *Worker) reconcileCloudInventory(ctx context.Context, now time.Time) {
 	for _, group := range groups {
 		attemptKey := "inventory_reconcile_attempt_" + group.GroupKey
 		lastAttempt, _ := strconv.ParseInt(w.Store.GetSetting(attemptKey, "0"), 10, 64)
-		if lastAttempt > 0 && now.Unix()-lastAttempt < int64(cloudInventoryInterval.Seconds()) {
+		if lastAttempt > 0 && now.Unix()-lastAttempt < int64(w.inventoryInterval().Seconds()) {
 			continue
 		}
 		// Record attempts as well as successes so a temporary provider failure
-		// cannot turn the once-per-ten-minute inventory call into a retry storm.
+		// cannot turn the inventory call into a retry storm.
 		_ = w.Store.SetSetting(attemptKey, strconv.FormatInt(now.Unix(), 10))
 		client := w.Cloud
 		if w.CloudFactory != nil {
@@ -391,7 +399,7 @@ func (w *Worker) purgeOrphanedRows(ctx context.Context, groups []app.AccountGrou
 		key := group.AccessKeyID + "|" + group.RegionID
 		attemptKey := "inventory_orphan_attempt_" + key
 		lastAttempt, _ := strconv.ParseInt(w.Store.GetSetting(attemptKey, "0"), 10, 64)
-		if lastAttempt > 0 && now.Unix()-lastAttempt < int64(cloudInventoryInterval.Seconds()) {
+		if lastAttempt > 0 && now.Unix()-lastAttempt < int64(w.inventoryInterval().Seconds()) {
 			continue
 		}
 		_ = w.Store.SetSetting(attemptKey, strconv.FormatInt(now.Unix(), 10))
@@ -651,10 +659,11 @@ func cacheTraffic(data map[string]any) (float64, bool) {
 
 func (w *Worker) runCachedAutomation(ctx context.Context, client cloud.Client, account *app.Account, now time.Time, threshold float64, thresholdAction, shutdownMode string, keepAlive, monthlyAutoStart bool) {
 	// Cached and fresh checks must enforce identical protection and interlocks.
+	before := *account
 	month := app.BillingNow(now).Format("2006-01")
 	cmsOK := !account.ProtectionSuspended && account.TrafficAPIStatus != "error" && account.TrafficAPIStatus != "unknown" && account.TrafficAPIStatus != "fallback_cdt" && (account.TrafficBillingMonth == month || account.TrafficBillingMonth == "")
 	w.applyTrafficProtection(ctx, client, account, now, threshold, thresholdAction, shutdownMode, account.TrafficUsed, cmsOK, keepAlive, monthlyAutoStart)
-	if err := w.Store.SaveObservation(*account); err != nil {
+	if err := w.Store.SaveMonitorSample(before, *account); err != nil {
 		w.Store.AddLog("error", "保存缓存自动化状态失败: "+err.Error())
 	}
 }
