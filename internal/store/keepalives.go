@@ -71,7 +71,7 @@ func (s *Store) SaveKeepalive(rule app.KeepaliveRule) (*app.KeepaliveRule, error
 func (s *Store) GetKeepalive(accountID int64) (*app.KeepaliveRule, error) {
 	var r app.KeepaliveRule
 	var enabled int
-	err := s.DB.QueryRow(`SELECT account_id,enabled,COALESCE(start_time,''),COALESCE(end_time,''),COALESCE(start_day,0),COALESCE(end_day,0),COALESCE(last_check_at,0),COALESCE(last_start_at,0),COALESCE(last_stop_at,0),COALESCE(last_note,''),COALESCE(updated_at,0) FROM keepalives WHERE account_id=?`, accountID).
+	err := s.DB.QueryRow(`SELECT account_id,enabled,COALESCE(start_time,''),COALESCE(end_time,''),COALESCE(start_day,0),COALESCE(end_day,0),COALESCE(last_check_at,0),COALESCE(last_start_at,0),COALESCE(last_stop_at,0),COALESCE(last_note,''),COALESCE(updated_at,0) FROM `+s.live("keepalives")+` WHERE account_id=?`, accountID).
 		Scan(&r.AccountID, &enabled, &r.StartTime, &r.EndTime, &r.StartDay, &r.EndDay, &r.LastCheckAt, &r.LastStartAt, &r.LastStopAt, &r.LastNote, &r.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -85,7 +85,7 @@ func (s *Store) GetKeepalive(accountID int64) (*app.KeepaliveRule, error) {
 }
 
 func (s *Store) ListKeepalives() (map[int64]app.KeepaliveRule, error) {
-	rows, err := s.DB.Query(`SELECT account_id,enabled,COALESCE(start_time,''),COALESCE(end_time,''),COALESCE(start_day,0),COALESCE(end_day,0),COALESCE(last_check_at,0),COALESCE(last_start_at,0),COALESCE(last_stop_at,0),COALESCE(last_note,''),COALESCE(updated_at,0) FROM keepalives`)
+	rows, err := s.DB.Query(`SELECT account_id,enabled,COALESCE(start_time,''),COALESCE(end_time,''),COALESCE(start_day,0),COALESCE(end_day,0),COALESCE(last_check_at,0),COALESCE(last_start_at,0),COALESCE(last_stop_at,0),COALESCE(last_note,''),COALESCE(updated_at,0) FROM ` + s.live("keepalives"))
 	if err != nil {
 		return nil, err
 	}
@@ -111,6 +111,18 @@ func (s *Store) DeleteKeepalive(accountID int64) error {
 }
 
 func (s *Store) UpdateKeepaliveRuntime(accountID int64, checkAt, startAt, stopAt int64, note string) error {
+	// Only a repeated check with the same note can wait. Start/stop times and
+	// changed notes (including a new failure) are always written immediately.
+	if s.lowIO && checkAt > 0 && startAt == 0 && stopAt == 0 {
+		res, err := s.DB.Exec(`INSERT OR REPLACE INTO pending_keepalive_checks
+            SELECT account_id,? FROM keepalives WHERE account_id=? AND enabled=1 AND last_note=?`, checkAt, accountID, note)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n > 0 {
+			return err
+		}
+	}
 	_, err := s.DB.Exec(`UPDATE keepalives SET
 		last_check_at=CASE WHEN ?>0 THEN ? ELSE last_check_at END,
 		last_start_at=CASE WHEN ?>0 THEN ? ELSE last_start_at END,

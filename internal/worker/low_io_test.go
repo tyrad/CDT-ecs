@@ -43,6 +43,8 @@ func TestNASMonitorWrites(t *testing.T) {
 			now := time.Date(today.Year(), today.Month(), 11, 8, 0, 0, 0, app.BeijingLocation)
 			must(st.UpsertAccount(app.Account{ID: 1, AccessKeyID: "local-test", RegionID: "cn-hongkong", InstanceID: "i-test", MaxTraffic: 100,
 				InstanceStatus: "Running", HealthStatus: "ok", TrafficAPIStatus: "ok", TrafficBillingMonth: now.Format("2006-01")}))
+			_, err = st.SaveKeepalive(app.KeepaliveRule{AccountID: 1, Enabled: true, StartTime: "05:00", EndTime: "01:00"})
+			must(err)
 			c := &lowIOCloud{fakeCloud: fakeCloud{describeStatus: "Running"}}
 			w := Worker{Store: st, Cloud: c}
 			poll := func() {

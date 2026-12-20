@@ -58,6 +58,15 @@ func (s *Store) pending(table string) string {
 func (s *Store) initLowIO() error {
 	if _, err := s.DB.Exec(`PRAGMA temp_store=MEMORY;
         CREATE TEMP TABLE pending_accounts(account_id INTEGER PRIMARY KEY, traffic_used REAL, updated_at INTEGER, last_seen_at INTEGER);
+        CREATE TEMP TABLE pending_keepalive_checks(account_id INTEGER PRIMARY KEY, checked INTEGER NOT NULL);
+        CREATE TEMP VIEW live_keepalives AS
+            SELECT k.account_id,k.enabled,k.start_time,k.end_time,k.start_day,k.end_day,
+                COALESCE(p.checked,k.last_check_at) AS last_check_at,k.last_start_at,k.last_stop_at,k.last_note,k.updated_at
+            FROM main.keepalives k LEFT JOIN pending_keepalive_checks p ON k.account_id=p.account_id;
+        CREATE TEMP TRIGGER invalidate_keepalive AFTER UPDATE ON main.keepalives
+            BEGIN DELETE FROM pending_keepalive_checks WHERE account_id=OLD.account_id; END;
+        CREATE TEMP TRIGGER discard_keepalive AFTER DELETE ON main.keepalives
+            BEGIN DELETE FROM pending_keepalive_checks WHERE account_id=OLD.account_id; END;
         CREATE TEMP TABLE pending_heartbeat(id INTEGER PRIMARY KEY, message TEXT, created_at INTEGER);
         CREATE TEMP TRIGGER invalidate_reading AFTER UPDATE OF traffic_used,traffic_billing_month,updated_at,last_seen_at,instance_status,instance_id,region_id,access_key_id,group_key,is_deleted,cloud_presence ON main.accounts
         BEGIN DELETE FROM pending_accounts WHERE account_id=OLD.id; END;`); err != nil {
@@ -113,6 +122,8 @@ func (s *Store) flushSamples(tx *sql.Tx) error {
 	_, err := tx.Exec(`UPDATE accounts SET traffic_used=p.traffic_used,updated_at=p.updated_at,last_seen_at=p.last_seen_at
         FROM pending_accounts p WHERE accounts.id=p.account_id AND accounts.is_deleted=0;
         DELETE FROM pending_accounts;
+        UPDATE keepalives SET last_check_at=p.checked FROM pending_keepalive_checks p WHERE keepalives.account_id=p.account_id;
+        DELETE FROM pending_keepalive_checks;
         INSERT INTO logs(type,message,created_at) SELECT 'heartbeat',message,created_at FROM pending_heartbeat;
         DELETE FROM pending_heartbeat;`)
 	return err

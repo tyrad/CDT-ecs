@@ -185,3 +185,43 @@ func TestNASConcurrentCheckpoint(t *testing.T) {
 		t.Fatal("lost updates during checkpoint")
 	}
 }
+
+func TestNASKeepaliveRuntime(t *testing.T) {
+	s, err := OpenWithLowIO(t.TempDir(), true)
+	requireNAS(t, err)
+	defer s.Close()
+	requireNAS(t, s.UpsertAccount(app.Account{ID: 1, InstanceID: "i-local", RegionID: "test"}))
+	_, err = s.SaveKeepalive(app.KeepaliveRule{AccountID: 1, Enabled: true})
+	requireNAS(t, err)
+	check := func(live, durable, start, stop int64) {
+		t.Helper()
+		one, err := s.GetKeepalive(1)
+		requireNAS(t, err)
+		list, err := s.ListKeepalives()
+		requireNAS(t, err)
+		var at, on, off int64
+		requireNAS(t, s.DB.QueryRow("SELECT last_check_at,last_start_at,last_stop_at FROM keepalives WHERE account_id=1").Scan(&at, &on, &off))
+		if one.LastCheckAt != live || list[1].LastCheckAt != live || at != durable || on != start || off != stop {
+			t.Fatalf("live %d list %d durable %d start %d stop %d", one.LastCheckAt, list[1].LastCheckAt, at, on, off)
+		}
+	}
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 10, 0, 0, "running"))
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 20, 0, 0, "running"))
+	check(20, 10, 0, 0)
+	requireNAS(t, s.FlushSamples())
+	check(20, 20, 0, 0)
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 30, 0, 0, "running"))
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 40, 0, 40, "stopped"))
+	requireNAS(t, s.FlushSamples())
+	check(40, 40, 0, 40)
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 50, 50, 0, "running"))
+	check(50, 50, 50, 40)
+	requireNAS(t, s.UpdateKeepaliveRuntime(1, 60, 0, 0, "running"))
+	requireNAS(t, s.DeleteKeepalive(1))
+	requireNAS(t, s.FlushSamples())
+	rule, err := s.GetKeepalive(1)
+	requireNAS(t, err)
+	if rule != nil {
+		t.Fatal("checkpoint recreated deleted keepalive")
+	}
+}
